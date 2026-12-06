@@ -52,24 +52,33 @@ BIN_MAX_AGE = 0.4       # s, a reading is kept this long (~2 scans) unless
 
 _STOP_CMD = b"\xA5\x25"
 _SCAN_CMD = b"\xA5\x20"
+_RESET_CMD = b"\xA5\x40"
 
 
-def find_lidar_port():
-    """Best guess for the lidar's serial port.
+def lidar_port_candidates():
+    """Ports that might be the lidar, best guess first. Never the motor board.
 
     The motor board is /dev/myserial -> ttyUSB0 on our car; the lidar is the
-    other ttyUSB. The numbers depend on plug-in order, so look it up.
+    other ttyUSB (ttyUSB1). The numbers depend on plug-in order, so look it
+    up. /dev/rplidar (Yahboom udev name) is tried last: on our car it exists
+    but the lidar did not answer there.
     """
-    if os.path.exists("/dev/rplidar"):
-        return "/dev/rplidar"
     motor = None
     if os.path.exists(MOTOR_BOARD_LINK):
         motor = os.path.realpath(MOTOR_BOARD_LINK)
-    candidates = [p for p in sorted(glob.glob("/dev/ttyUSB*"))
-                  if os.path.realpath(p) != motor]
-    if candidates:
-        return candidates[0]
-    return FALLBACK_PORT
+    out = []
+    for p in sorted(glob.glob("/dev/ttyUSB*")) + ["/dev/rplidar"]:
+        if not os.path.exists(p):
+            continue
+        real = os.path.realpath(p)
+        if real == motor or real in [os.path.realpath(q) for q in out]:
+            continue
+        out.append(p)
+    return out or [FALLBACK_PORT]
+
+
+def find_lidar_port():
+    return lidar_port_candidates()[0]
 
 
 class Lidar(object):
@@ -81,7 +90,11 @@ class Lidar(object):
 
     def __init__(self, port=None, baudrate=LIDAR_BAUD,
                  front_offset=FRONT_ANGLE_OFFSET, clockwise=LIDAR_CLOCKWISE):
-        self.port = port or LIDAR_PORT or find_lidar_port()
+        if port or LIDAR_PORT:
+            self._candidates = [port or LIDAR_PORT]
+        else:
+            self._candidates = lidar_port_candidates()
+        self.port = self._candidates[0]
         self.baudrate = baudrate
         self.front_offset = front_offset
         self.clockwise = clockwise
@@ -100,6 +113,23 @@ class Lidar(object):
 
     # ---------- start / stop ----------
     def start(self):
+        """Open the lidar. With auto-detect, tries each candidate port."""
+        errors = []
+        for port in self._candidates:
+            self.port = port
+            try:
+                self._start_on_port()
+                return
+            except Exception as e:
+                errors.append("{}: {}".format(port, e))
+                if len(self._candidates) > 1:
+                    print("  no lidar on {} ({})".format(port, e))
+        raise RuntimeError(
+            "Lidar not found. Tried:\n  " + "\n  ".join(errors) +
+            "\nCheck `ls -l /dev/ttyUSB* /dev/myserial`, that the lidar spins,"
+            " and reseat its USB cable.")
+
+    def _start_on_port(self):
         if (os.path.exists(MOTOR_BOARD_LINK) and
                 os.path.realpath(self.port) == os.path.realpath(MOTOR_BOARD_LINK)):
             raise RuntimeError(
@@ -108,19 +138,16 @@ class Lidar(object):
         self._ser = serial.Serial(self.port, self.baudrate, timeout=0.2)
         self._ser.setDTR(False)          # spins the motor on RPLIDAR A1
         time.sleep(0.5)
-        self._ser.write(_STOP_CMD)       # clear any old scan
-        time.sleep(0.05)
-        self._ser.reset_input_buffer()
-        self._ser.write(_SCAN_CMD)
-
-        descriptor = self._ser.read(7)
-        if (len(descriptor) != 7 or descriptor[0] != 0xA5
-                or descriptor[1] != 0x5A):
-            self.stop()
-            raise RuntimeError(
-                "No scan reply from lidar on {} at {} baud. "
-                "Check the port/baud rate and reseat the USB cable.".format(
-                    self.port, self.baudrate))
+        if not self._request_scan():
+            # second try: full reset of the lidar, then ask again
+            self._ser.write(_RESET_CMD)
+            time.sleep(1.0)
+            if not self._request_scan():
+                self.stop()
+                raise RuntimeError(
+                    "No scan reply from lidar on {} at {} baud. "
+                    "Run `python3 lidar_probe.py` to diagnose.".format(
+                        self.port, self.baudrate))
 
         self._running = True
         self._thread = threading.Thread(target=self._read_loop)
@@ -135,6 +162,25 @@ class Lidar(object):
             time.sleep(0.05)
         self.stop()
         raise RuntimeError("Lidar answered but sent no scan data")
+
+    def _request_scan(self):
+        """Stop any old scan, start a new one, wait up to 1.5 s for the reply.
+
+        Leftover scan bytes can arrive before the reply, so search for the
+        reply header instead of expecting it in the first 7 bytes.
+        """
+        self._ser.write(_STOP_CMD)       # clear any old scan
+        time.sleep(0.2)
+        self._ser.reset_input_buffer()
+        self._ser.write(_SCAN_CMD)
+        got = bytearray()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            got.extend(self._ser.read(64))
+            i = got.find(b"\xA5\x5A")
+            if i >= 0 and len(got) >= i + 7:
+                return True
+        return False
 
     def stop(self):
         self._running = False
