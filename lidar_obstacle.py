@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Lidar reader for the ROSMASTER X3 (RPLIDAR) -- no ROS needed.
+Lidar reader for the ROSMASTER X3 (RPLIDAR A1) -- no ROS needed.
 
 Talks to the RPLIDAR directly over USB serial (same approach as
 random_drive.py, which talks to the motor board directly with
@@ -10,20 +10,32 @@ Run this file by itself to TEST / CALIBRATE the lidar.
 The car's wheels never move in this mode:
 
     python3 lidar_obstacle.py
+    python3 lidar_obstacle.py --port /dev/ttyUSB1 --front-offset 180
 """
 
+import argparse
+import glob
 import math
+import os
 import threading
 import time
 
-import serial
+try:
+    import serial
+except ImportError:          # lets sim_test.py run on a laptop without pyserial
+    serial = None
 
 # ---------------- Lidar configuration ----------------
-LIDAR_PORT = "/dev/rplidar"   # Yahboom udev name; fallback is usually /dev/ttyUSB1
-LIDAR_BAUD = 115200           # RPLIDAR A1 = 115200, S2 = 1000000
+# None = auto-detect: /dev/rplidar if it exists, otherwise the ttyUSB that
+# is NOT the motor board (/dev/myserial). On our car that is /dev/ttyUSB1.
+LIDAR_PORT = None
+LIDAR_BAUD = 115200           # RPLIDAR A1 = 115200 (confirmed on the car)
+MOTOR_BOARD_LINK = "/dev/myserial"
+FALLBACK_PORT = "/dev/ttyUSB1"
 
 # Raw lidar angle (degrees) that points at the FRONT of the car.
-# Find it with calibration mode (see bottom of this file).
+# Find it with calibration mode (see bottom of this file), then COMMIT the
+# value so a `git pull` on the car doesn't lose it again.
 FRONT_ANGLE_OFFSET = 0.0
 
 # RPLIDAR reports angles clockwise. We convert so that
@@ -34,29 +46,50 @@ LIDAR_CLOCKWISE = True
 
 MIN_VALID_DIST = 0.12   # m, closer hits are the car's own parts -> ignored
 MAX_VALID_DIST = 8.0    # m
-DATA_TIMEOUT = 0.5      # s, readings older than this are not trusted
+DATA_TIMEOUT = 0.5      # s, no packets for this long -> lidar unhealthy
+BIN_MAX_AGE = 0.4       # s, a reading is kept this long (~2 scans) unless
+                        #    a newer VALID reading replaces it
 
 _STOP_CMD = b"\xA5\x25"
 _SCAN_CMD = b"\xA5\x20"
 
 
+def find_lidar_port():
+    """Best guess for the lidar's serial port.
+
+    The motor board is /dev/myserial -> ttyUSB0 on our car; the lidar is the
+    other ttyUSB. The numbers depend on plug-in order, so look it up.
+    """
+    if os.path.exists("/dev/rplidar"):
+        return "/dev/rplidar"
+    motor = None
+    if os.path.exists(MOTOR_BOARD_LINK):
+        motor = os.path.realpath(MOTOR_BOARD_LINK)
+    candidates = [p for p in sorted(glob.glob("/dev/ttyUSB*"))
+                  if os.path.realpath(p) != motor]
+    if candidates:
+        return candidates[0]
+    return FALLBACK_PORT
+
+
 class Lidar(object):
     """Reads RPLIDAR scans in a background thread.
 
-    Keeps one distance per degree (index 0..359, robot frame:
-    0 = front, 90 = left, 180 = back, 270 = right).
+    Keeps one reading per degree in the robot frame
+    (0 = front, +90 = left, +-180 = back, -90 = right).
     """
 
-    def __init__(self, port=LIDAR_PORT, baudrate=LIDAR_BAUD,
+    def __init__(self, port=None, baudrate=LIDAR_BAUD,
                  front_offset=FRONT_ANGLE_OFFSET, clockwise=LIDAR_CLOCKWISE):
-        self.port = port
+        self.port = port or LIDAR_PORT or find_lidar_port()
         self.baudrate = baudrate
         self.front_offset = front_offset
         self.clockwise = clockwise
 
         self._dist = [float("inf")] * 360   # m
+        self._angle = [0.0] * 360           # exact robot angle of the reading
         self._raw = [0.0] * 360             # raw angle that filled each bin
-        self._stamp = [0.0] * 360           # time of last reading
+        self._stamp = [-1e9] * 360          # time of last VALID reading
         self._lock = threading.Lock()
 
         self._ser = None
@@ -67,6 +100,11 @@ class Lidar(object):
 
     # ---------- start / stop ----------
     def start(self):
+        if (os.path.exists(MOTOR_BOARD_LINK) and
+                os.path.realpath(self.port) == os.path.realpath(MOTOR_BOARD_LINK)):
+            raise RuntimeError(
+                "{} is the MOTOR BOARD, not the lidar. "
+                "Check `ls -l /dev/ttyUSB* /dev/myserial`.".format(self.port))
         self._ser = serial.Serial(self.port, self.baudrate, timeout=0.2)
         self._ser.setDTR(False)          # spins the motor on RPLIDAR A1
         time.sleep(0.5)
@@ -81,7 +119,8 @@ class Lidar(object):
             self.stop()
             raise RuntimeError(
                 "No scan reply from lidar on {} at {} baud. "
-                "Check the port/baud rate.".format(self.port, self.baudrate))
+                "Check the port/baud rate and reseat the USB cable.".format(
+                    self.port, self.baudrate))
 
         self._running = True
         self._thread = threading.Thread(target=self._read_loop)
@@ -132,35 +171,56 @@ class Lidar(object):
     def _store(self, points, now):
         with self._lock:
             for raw_angle, dist_m in points:
+                # Invalid returns (no echo, self-hit, out of range) are
+                # SKIPPED. They used to overwrite the bin with "clear", so
+                # dark/shiny/thin obstacles flickered away and the car drove
+                # into them. The last valid reading now stays until it ages
+                # out after BIN_MAX_AGE.
+                if not (MIN_VALID_DIST <= dist_m <= MAX_VALID_DIST):
+                    continue
                 angle = raw_angle - self.front_offset
                 if self.clockwise:
                     angle = -angle
+                angle = (angle + 180.0) % 360.0 - 180.0    # -180..180
                 idx = int(round(angle)) % 360
-                if dist_m < MIN_VALID_DIST or dist_m > MAX_VALID_DIST:
-                    dist_m = float("inf")   # no hit / self hit = clear
                 self._dist[idx] = dist_m
+                self._angle[idx] = angle
                 self._raw[idx] = raw_angle
                 self._stamp[idx] = now
             self.last_data_time = now
 
     # ---------- queries used by the drive code ----------
-    def is_healthy(self):
+    def is_healthy(self, now=None):
         """True if fresh lidar data is arriving."""
-        return (self._running and self.error is None and
-                time.monotonic() - self.last_data_time < DATA_TIMEOUT)
+        if now is None:
+            now = time.monotonic()
+        return (self.error is None and
+                now - self.last_data_time < DATA_TIMEOUT)
 
-    def min_distance(self, from_deg, to_deg):
+    def points(self, now=None):
+        """Recent valid readings as [(robot_angle_deg, distance_m), ...]."""
+        if now is None:
+            now = time.monotonic()
+        out = []
+        with self._lock:
+            for idx in range(360):
+                if now - self._stamp[idx] <= BIN_MAX_AGE:
+                    out.append((self._angle[idx], self._dist[idx]))
+        return out
+
+    def min_distance(self, from_deg, to_deg, now=None):
         """Closest obstacle between two robot-frame angles (deg).
 
         Example: min_distance(-30, 30) = closest thing in front.
         Returns (distance_m, angle_deg); distance is inf if clear.
         """
-        now = time.monotonic()
+        if now is None:
+            now = time.monotonic()
         best, best_angle = float("inf"), None
         with self._lock:
             for deg in range(int(from_deg), int(to_deg) + 1):
                 idx = deg % 360
-                if now - self._stamp[idx] <= DATA_TIMEOUT:
+                if now - self._stamp[idx] <= BIN_MAX_AGE:
                     if self._dist[idx] < best:
                         best, best_angle = self._dist[idx], deg
         return best, best_angle
@@ -210,10 +270,20 @@ def _fmt(d):
 
 
 def main():
-    lidar = Lidar()
-    print("Opening lidar on {} ...".format(lidar.port))
+    parser = argparse.ArgumentParser(description="Lidar calibration (wheels never move)")
+    parser.add_argument("--port", help="lidar serial port (default: auto)")
+    parser.add_argument("--front-offset", type=float, default=FRONT_ANGLE_OFFSET,
+                        help="raw angle that points at the car's front")
+    args = parser.parse_args()
+
+    lidar = Lidar(port=args.port, front_offset=args.front_offset)
+    print("Opening lidar on {} (front offset {:.1f} deg) ...".format(
+        lidar.port, lidar.front_offset))
     lidar.start()
-    print("Lidar running. Ctrl+C to quit. (Motors are NOT used.)\n")
+    print("Lidar running. Ctrl+C to quit. (Motors are NOT used.)")
+    print("Box straight ahead -> nearest should read robot ~0 deg.")
+    print("  If not, set FRONT_ANGLE_OFFSET to the printed RAW angle.")
+    print("Box on the LEFT -> ~+90 deg. If it reads -90, flip LIDAR_CLOCKWISE.\n")
     try:
         while True:
             time.sleep(0.5)
