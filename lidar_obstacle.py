@@ -50,6 +50,23 @@ DATA_TIMEOUT = 0.5      # s, no packets for this long -> lidar unhealthy
 BIN_MAX_AGE = 0.4       # s, a reading is kept this long (~2 scans) unless
                         #    a newer VALID reading replaces it
 
+# ---------------- Self-mask: landing-platform supports ----------------
+# The platform's supports stand on the car, so the lidar sees them as
+# obstacles a few cm away that never move. While the car is standing still
+# before a run, the code LEARNS where they are and ignores them afterwards.
+# Only readings no farther than the support (+ margin) are ignored in those
+# few degrees; anything farther away in that direction is still seen.
+SELF_MASK_MAX_DIST = 0.25     # m, only things this close can be part of the car
+SELF_MASK_MIN_FRACTION = 0.7  # must be seen in 70% of checks while learning
+SELF_MASK_MARGIN = 0.04       # m, ignore up to this far beyond the support
+SELF_MASK_SPREAD = 2          # deg, also mask this many neighbouring degrees
+SELF_MASK_MAX_WIDTH = 30      # deg, a wider close object is NOT a support
+                              #      (e.g. a wall next to the car) -> not masked
+# Optional fixed masks, used even without learning:
+#   [(from_deg, to_deg, max_dist_m), ...]   e.g. [(40, 50, 0.22)]
+# Calibration mode prints a ready-to-paste line for this.
+SELF_MASK_FIXED = []
+
 _STOP_CMD = b"\xA5\x25"
 _SCAN_CMD = b"\xA5\x20"
 _RESET_CMD = b"\xA5\x40"
@@ -104,6 +121,21 @@ class Lidar(object):
         self._raw = [0.0] * 360             # raw angle that filled each bin
         self._stamp = [-1e9] * 360          # time of last VALID reading
         self._lock = threading.Lock()
+
+        # readings in bin i closer than _mask[i] are the car's own parts
+        self._mask = [0.0] * 360
+        for a, b, d in SELF_MASK_FIXED:
+            a, b = int(a), int(b)
+            if b < a:                 # e.g. (175, -175) = across the back
+                b += 360
+            for deg in range(a, b + 1):
+                self._mask[deg % 360] = max(self._mask[deg % 360], d)
+        self.mask_max_dist = SELF_MASK_MAX_DIST   # main raises it for a big platform
+        self._close_stamp = [-1e9] * 360    # last return within mask_max_dist
+        self._close_dist = [0.0] * 360
+        self._learn_hits = None
+        self._learn_far = None
+        self._learn_samples = 0
 
         self._ser = None
         self._thread = None
@@ -217,18 +249,28 @@ class Lidar(object):
     def _store(self, points, now):
         with self._lock:
             for raw_angle, dist_m in points:
-                # Invalid returns (no echo, self-hit, out of range) are
-                # SKIPPED. They used to overwrite the bin with "clear", so
-                # dark/shiny/thin obstacles flickered away and the car drove
-                # into them. The last valid reading now stays until it ages
-                # out after BIN_MAX_AGE.
-                if not (MIN_VALID_DIST <= dist_m <= MAX_VALID_DIST):
-                    continue
+                if not (0.0 < dist_m <= MAX_VALID_DIST):
+                    continue                    # no echo / out of range
                 angle = raw_angle - self.front_offset
                 if self.clockwise:
                     angle = -angle
                 angle = (angle + 180.0) % 360.0 - 180.0    # -180..180
                 idx = int(round(angle)) % 360
+                # every close return counts for learning the self-mask,
+                # even ones below MIN_VALID_DIST (a support right at that
+                # limit would otherwise be learned only half the time)
+                if dist_m <= self.mask_max_dist:
+                    self._close_stamp[idx] = now
+                    self._close_dist[idx] = dist_m
+                # Invalid returns (no echo, self-hit, out of range) are
+                # SKIPPED. They used to overwrite the bin with "clear", so
+                # dark/shiny/thin obstacles flickered away and the car drove
+                # into them. The last valid reading now stays until it ages
+                # out after BIN_MAX_AGE.
+                if dist_m < MIN_VALID_DIST:
+                    continue
+                if dist_m <= self._mask[idx]:
+                    continue                    # platform support, not an obstacle
                 self._dist[idx] = dist_m
                 self._angle[idx] = angle
                 self._raw[idx] = raw_angle
@@ -271,12 +313,103 @@ class Lidar(object):
                         best, best_angle = self._dist[idx], deg
         return best, best_angle
 
+    # ---------- self-mask learning (car must stand still) ----------
+    def begin_mask_learning(self):
+        self._learn_hits = [0] * 360
+        self._learn_far = [0.0] * 360
+        self._learn_samples = 0
+
+    def sample_mask(self, now=None):
+        """Call every ~0.1 s while the car stands still."""
+        if self._learn_hits is None:
+            return
+        if now is None:
+            now = time.monotonic()
+        if not self.is_healthy(now):
+            return
+        with self._lock:
+            for idx in range(360):
+                if now - self._close_stamp[idx] <= 0.25:
+                    self._learn_hits[idx] += 1
+                    if self._close_dist[idx] > self._learn_far[idx]:
+                        self._learn_far[idx] = self._close_dist[idx]
+        self._learn_samples += 1
+
+    def finish_mask_learning(self):
+        """Turn what was learned into the mask. Returns a list of text lines."""
+        hits, far, n = self._learn_hits, self._learn_far, self._learn_samples
+        self._learn_hits = None
+        if hits is None or n < 5:
+            return ["self-mask: not enough lidar data to learn (nothing masked)"]
+        steady = [hits[i] >= SELF_MASK_MIN_FRACTION * n for i in range(360)]
+        # widen by SELF_MASK_SPREAD so one support isn't split into pieces
+        grown = [any(steady[(i + k) % 360]
+                     for k in range(-SELF_MASK_SPREAD, SELF_MASK_SPREAD + 1))
+                 for i in range(360)]
+        if all(grown):
+            return ["self-mask: something is close ALL around the car - "
+                    "nothing masked. Check the lidar view!"]
+        # group neighbouring degrees into clusters (wrapping at 180)
+        start = grown.index(False)
+        clusters, cur = [], []
+        for k in range(1, 361):
+            i = (start + k) % 360
+            if grown[i]:
+                cur.append(i)
+            elif cur:
+                clusters.append(cur)
+                cur = []
+        lines = []
+        new_mask = list(self._mask)
+        for c in clusters:
+            lo, hi = _signed(c[0]), _signed(c[-1])
+            reach = max(far[i] for i in c)
+            width = len(c) - 2 * SELF_MASK_SPREAD
+            if width > SELF_MASK_MAX_WIDTH:
+                lines.append("self-mask: NOT masking {:+d}..{:+d} deg ({:.2f} m): "
+                             "too wide to be a support - is the car next to "
+                             "something?".format(lo, hi, reach))
+                continue
+            limit = max(reach + SELF_MASK_MARGIN, MIN_VALID_DIST)
+            for i in c:
+                new_mask[i] = max(new_mask[i], limit)
+            lines.append("self-mask: ignoring {:+d}..{:+d} deg closer than "
+                         "{:.2f} m (support)".format(lo, hi, limit))
+        if not lines:
+            lines.append("self-mask: no supports seen (nothing masked)")
+        with self._lock:
+            self._mask = new_mask
+            for i in range(360):      # drop readings that are now masked
+                if self._dist[i] <= self._mask[i]:
+                    self._stamp[i] = -1e9
+        return lines
+
+    def mask_as_config(self):
+        """The current mask as a SELF_MASK_FIXED line to paste into this file."""
+        out, k = [], 0
+        m = [self._mask[d % 360] for d in range(-180, 180)]   # m[k] = angle k-180
+        while k < 360:
+            if m[k] > 0:
+                j = k
+                while j + 1 < 360 and abs(m[j + 1] - m[k]) < 1e-9:
+                    j += 1
+                out.append("({}, {}, {:.2f})".format(k - 180, j - 180, m[k]))
+                k = j + 1
+            else:
+                k += 1
+        return "SELF_MASK_FIXED = [{}]".format(", ".join(out))
+
     def nearest_raw(self):
         """(distance_m, robot_angle, raw_lidar_angle) of nearest point."""
         dist, angle = self.min_distance(-180, 179)
         if angle is None:
             return dist, None, None
         return dist, angle, self._raw[angle % 360]
+
+
+def _signed(idx):
+    """Bin index 0..359 -> angle -180..179."""
+    return idx - 360 if idx >= 180 else idx
 
 
 def parse_packets(buf):
@@ -320,6 +453,8 @@ def main():
     parser.add_argument("--port", help="lidar serial port (default: auto)")
     parser.add_argument("--front-offset", type=float, default=FRONT_ANGLE_OFFSET,
                         help="raw angle that points at the car's front")
+    parser.add_argument("--no-mask", action="store_true",
+                        help="don't learn the platform-support mask")
     args = parser.parse_args()
 
     lidar = Lidar(port=args.port, front_offset=args.front_offset)
@@ -327,6 +462,18 @@ def main():
         lidar.port, lidar.front_offset))
     lidar.start()
     print("Lidar running. Ctrl+C to quit. (Motors are NOT used.)")
+    if not args.no_mask:
+        print("Learning platform supports for 3 s - keep hands and objects away...")
+        lidar.begin_mask_learning()
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            time.sleep(0.1)
+            lidar.sample_mask()
+        for line in lidar.finish_mask_learning():
+            print("  " + line)
+        print("  To make it permanent, paste into lidar_obstacle.py:")
+        print("    " + lidar.mask_as_config())
+        print("")
     print("Box straight ahead -> nearest should read robot ~0 deg.")
     print("  If not, set FRONT_ANGLE_OFFSET to the printed RAW angle.")
     print("Box on the LEFT -> ~+90 deg. If it reads -90, flip LIDAR_CLOCKWISE.\n")

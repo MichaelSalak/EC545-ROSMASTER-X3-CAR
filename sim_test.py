@@ -10,7 +10,7 @@ drive_logic.DriveController, so this tests the code that runs on the car.
 
 It's a model with guessed dropout rates and car size, not proof.
 
-    python3 sim_test.py [--runs N] [--seconds S] [--packet-loss 0.05] [--seed 1]
+    python3 sim_test.py [--runs N] [--seconds S] [--packet-loss 0.05] [--legs] [--radius R]
 """
 
 import argparse
@@ -34,7 +34,10 @@ SAMPLES_PER_REV = 360
 BASE_DROPOUT = 0.02
 RANGE_NOISE = 0.01
 MOTOR_TAU = 0.10              # s, wheel speed lag
-CAR_HALF_LEN = 0.15           # m, lidar at centre of the car (guess)
+# simulated platform supports (car frame, x forward / y left, radius), in the
+# lidar's scan plane like the real 10 cm supports; --legs turns them on
+LEGS = [(0.09, 0.10, 0.012), (0.09, -0.10, 0.012),
+        (-0.09, 0.10, 0.012), (-0.09, -0.10, 0.012)]
 ROOM = 4.0
 
 # ---------------- world ----------------
@@ -56,7 +59,7 @@ for _x in (2.5, 2.9):                            # chair legs (3 cm)
 CIRCLES.append((1.2, 1.2, 0.13, 0.70))           # dark bag
 
 
-def cast(px, py, ang):
+def cast(px, py, ang, extra_circles=()):
     """Distance to first hit along a ray, or inf if no echo."""
     dx, dy = math.cos(ang), math.sin(ang)
     best, best_drop = float("inf"), 0.0
@@ -72,7 +75,7 @@ def cast(px, py, ang):
         u = (wx * dy - wy * dx) / den
         if 0.0 <= u <= 1.0:
             best, best_drop = t, drop
-    for cx, cy, r, drop in CIRCLES:
+    for cx, cy, r, drop in list(CIRCLES) + list(extra_circles):
         fx, fy = cx - px, cy - py
         b = fx * dx + fy * dy
         if b <= 0:
@@ -127,7 +130,9 @@ def _pt_seg_dist(px, py, ax, ay, bx, by):
 
 def gap(px, py, th):
     """Smallest gap between car body and any obstacle (<= 0 = collision)."""
-    hx, hy = CAR_HALF_LEN, drive_logic.CAR_HALF_WIDTH
+    # car body as a rectangle centred on the lidar (front/rear assumed equal)
+    hx = max(drive_logic.BODY_FRONT, drive_logic.BODY_REAR)
+    hy = drive_logic.BODY_HALF_WIDTH
     corners = [(hx, hy), (hx, -hy), (-hx, hy), (-hx, -hy)]
     best = float("inf")
     for x1, y1, x2, y2, _ in SEGMENTS:
@@ -216,7 +221,7 @@ class OldController(object):
 
 
 # ---------------- one run ----------------
-def run(kind, seed, seconds, packet_loss):
+def run(kind, seed, seconds, packet_loss, legs=False, radius=None):
     random.seed(seed * 7919 + 1)
     rng = random.Random(seed)
     # random clear start pose
@@ -229,8 +234,18 @@ def run(kind, seed, seconds, packet_loss):
     if kind == "old":
         ctrl = OldController(rng)
     else:
-        ctrl = DriveController(rng=rng, log=lambda *a: None)
+        ctrl = DriveController(rng=rng, log=lambda *a: None, home_radius=radius)
         lidar = lidar_obstacle.Lidar(port="sim", front_offset=0.0, clockwise=True)
+    start_x, start_y = px, py
+    max_home = 0.0
+    mask_ok = True
+
+    def leg_circles(px, py, th):
+        if not legs:
+            return ()
+        c, s_ = math.cos(th), math.sin(th)
+        return [(px + lx * c - ly * s_, py + lx * s_ + ly * c, r, 0.05)
+                for lx, ly, r in LEGS]
 
     motor_cmd = (0.0, 0.0)      # what the motor board last received
     vel = [0.0, 0.0]            # actual wheel speeds
@@ -246,6 +261,30 @@ def run(kind, seed, seconds, packet_loss):
     gave_up = False
     t = 0.0
 
+    if kind == "new":
+        # stand still for 2 s and learn the platform supports, like the car
+        lidar.begin_mask_learning()
+        scan_angle = 0.0
+        while t < 2.0:
+            ray_acc += rays_per_tick
+            n = int(ray_acc)
+            ray_acc -= n
+            pts = []
+            for _ in range(n):
+                scan_angle = (scan_angle + 360.0 / SAMPLES_PER_REV) % 360.0
+                pts.append((scan_angle, cast(px, py, th + math.radians(scan_angle),
+                                             leg_circles(px, py, th))))
+            lidar._store([((-a) % 360.0, d) for a, d in pts], t)
+            lidar.sample_mask(t)
+            t += DT
+        lines = lidar.finish_mask_learning()
+        if legs and not any("ignoring" in ln for ln in lines):
+            mask_ok = False
+        t0 = t
+    else:
+        t0 = 0.0
+    seconds += t0
+
     while t < seconds:
         # --- lidar sweep during this tick ---
         ray_acc += rays_per_tick
@@ -254,7 +293,8 @@ def run(kind, seed, seconds, packet_loss):
         raw_points = []
         for _ in range(n):
             scan_angle = (scan_angle + 360.0 / SAMPLES_PER_REV) % 360.0
-            d = cast(px, py, th + math.radians(scan_angle))
+            d = cast(px, py, th + math.radians(scan_angle),
+                     leg_circles(px, py, th) if kind == "new" else ())
             raw_points.append((scan_angle, d))
         if kind == "old":
             for ang, d in raw_points:
@@ -296,10 +336,12 @@ def run(kind, seed, seconds, packet_loss):
             in_contact = False
             px, py, th = nx, ny, nth
             min_gap = min(min_gap, g)
+        max_home = max(max_home, math.hypot(px - start_x, py - start_y))
         t += DT
 
     return {"collisions": collisions, "jumps": jumps, "min_gap": min_gap,
-            "gave_up": gave_up, "obstacles": ctrl.obstacle_count}
+            "gave_up": gave_up, "obstacles": ctrl.obstacle_count,
+            "max_home": max_home, "mask_ok": mask_ok}
 
 
 def summary(kind, results):
@@ -310,9 +352,13 @@ def summary(kind, results):
     jumps = sum(r["jumps"] for r in results) / float(n)
     gap_ = min(r["min_gap"] for r in results)
     obs = sum(r["obstacles"] for r in results) / float(n)
+    far = max(r["max_home"] for r in results)
+    bad_mask = sum(1 for r in results if not r["mask_ok"])
     print("{:4s} | collisions {:3d} (in {:2d} runs) | gave up {:2d} | "
-          "jumps/run {:5.1f} | obstacles/run {:4.1f} | closest gap {:4.1f} cm".format(
-              kind.upper(), coll, runs_coll, gave, jumps, obs, gap_ * 100))
+          "jumps/run {:5.1f} | obstacles/run {:4.1f} | closest gap {:4.1f} cm | "
+          "farthest from start {:.2f} m{}".format(
+              kind.upper(), coll, runs_coll, gave, jumps, obs, gap_ * 100, far,
+              " | MASK NOT LEARNED in {} runs".format(bad_mask) if bad_mask else ""))
 
 
 def main():
@@ -322,11 +368,19 @@ def main():
     p.add_argument("--packet-loss", type=float, default=0.0,
                    help="fraction of motor commands lost on the serial link")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--legs", action="store_true",
+                   help="add platform supports on the car (NEW logic only; OLD "
+                        "would see them as obstacles all the time)")
+    p.add_argument("--radius", type=float, default=None,
+                   help="stay-near-start radius for NEW (default: drive_logic.HOME_RADIUS)")
+    p.add_argument("--new-only", action="store_true")
     a = p.parse_args()
-    print("{} runs x {:.0f} s, motor packet loss {:.0%}".format(
-        a.runs, a.seconds, a.packet_loss))
-    for kind in ("old", "new"):
-        res = [run(kind, a.seed + i, a.seconds, a.packet_loss) for i in range(a.runs)]
+    print("{} runs x {:.0f} s, motor packet loss {:.0%}{}".format(
+        a.runs, a.seconds, a.packet_loss, ", platform supports ON" if a.legs else ""))
+    kinds = ("new",) if (a.new_only or a.legs) else ("old", "new")
+    for kind in kinds:
+        res = [run(kind, a.seed + i, a.seconds, a.packet_loss, a.legs, a.radius)
+               for i in range(a.runs)]
         summary(kind, res)
 
 
